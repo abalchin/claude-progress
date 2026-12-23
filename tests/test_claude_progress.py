@@ -26,7 +26,7 @@ cp = importlib.util.module_from_spec(_spec)
 _loader.exec_module(cp)
 
 SID = "11111111-2222-3333-4444-555555555555"
-NOW = time.time()
+NOW = float(int(time.time()))  # whole seconds: file times round-trip exactly
 
 
 def iso(t):
