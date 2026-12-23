@@ -7,7 +7,7 @@ name = "claude-progress"
 dynamic = ["version"]
 description = "A terminal monitor for Claude Code: every session on this computer, its background tasks and agents, with progress bars, ETAs and usage limits. Reads local files only."
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = ["psutil>=5.7"]
 keywords = ["claude", "claude-code", "monitor", "progress", "terminal"]
 classifiers = [

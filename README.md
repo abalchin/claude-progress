@@ -8,7 +8,7 @@ and your plan's usage limits.
 It costs no tokens and makes no network calls. Everything it shows comes from
 files Claude Code already keeps on your computer and from the process table.
 
-Runs on Linux, macOS and Windows, with Python 3.9 or newer.
+Runs on Linux, macOS and Windows, with Python 3.10 or newer.
 
 ## Install
 

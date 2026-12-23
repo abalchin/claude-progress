@@ -2096,10 +2096,15 @@ def main():
     if args.interval <= 0:
         ap.error("--interval must be more than 0")
 
-    # Box drawing and bars must never crash output to a file or an old code page.
+    # Output to a pipe or file is UTF-8 everywhere. Otherwise Windows uses its old
+    # ANSI code page there, which garbles '·' and loses the box drawing. A console
+    # keeps its own encoding, and nothing it cannot show may crash the output.
     try:
-        sys.stdout.reconfigure(errors="replace")
-    except (AttributeError, ValueError):
+        if sys.stdout.isatty():
+            sys.stdout.reconfigure(errors="replace")
+        else:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
         pass
     tty_out = sys.stdout.isatty()
     ansi = tty_out and enable_windows_ansi()

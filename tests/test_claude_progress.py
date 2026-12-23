@@ -284,7 +284,6 @@ class Processes(unittest.TestCase):
         self.assertFalse(cp.is_session_process(me, {"procStart": str(int(ticks) - 500)}))
 
 
-@unittest.skipIf(os.name == "nt", "needs a POSIX shell to redirect output")
 class TaskDiscovery(Base):
     """A real child process writing to tasks/<id>.output, as Claude starts them."""
 
@@ -332,6 +331,7 @@ class TaskDiscovery(Base):
             self.skipTest("Linux only")
         self.check()
 
+    @unittest.skipIf(os.name == "nt", "Windows reports no fd numbers for open files")
     def test_macos_path(self):
         """The macOS branch (psutil open_files with fd numbers) also runs on Linux."""
         with mock.patch.object(cp, "IS_LINUX", False), mock.patch.object(cp, "IS_WINDOWS", False):
@@ -387,17 +387,23 @@ class CrossPlatform(unittest.TestCase):
                 mock.patch.object(cp, "IS_WINDOWS", True):
             self.assertEqual(cp.short_path("c:\\users\\me\\proj"), "~\\proj")
 
-    def test_cli_once_and_version(self):
+    def run_cli(self, *args):
         env = dict(os.environ, CLAUDE_CONFIG_DIR=CFG, NO_COLOR="1")
-        out = subprocess.run([sys.executable, SCRIPT, "--version"], env=env,
-                             capture_output=True, text=True, timeout=60)
-        self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertIn(cp.__version__, out.stdout)
+        env.pop("PYTHONIOENCODING", None)
+        env.pop("PYTHONUTF8", None)
+        out = subprocess.run([sys.executable, SCRIPT, *args], env=env,
+                             capture_output=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr.decode("utf-8", "replace"))
+        return out.stdout.decode("utf-8")  # strict: piped output must be UTF-8
+
+    def test_cli_once_and_version(self):
+        self.assertIn(cp.__version__, self.run_cli("--version"))
         for view in ("mini", "compact", "full"):
-            out = subprocess.run([sys.executable, SCRIPT, "--once", "-V", view], env=env,
-                                 capture_output=True, text=True, timeout=60)
-            self.assertEqual(out.returncode, 0, out.stderr)
-            self.assertIn("claude-progress", out.stdout)
+            text = self.run_cli("--once", "-V", view)
+            self.assertIn("claude-progress", text)
+            self.assertIn("·", text)
+            self.assertNotIn("\ufffd", text)
+        self.assertIn("╭─", self.run_cli("--once", "-V", "full"))
 
 
 if __name__ == "__main__":
