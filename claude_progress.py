@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""claude-progress: show every Claude Code session on this machine, its
+"""claude-progress: show every Claude Code session on this computer, its
 background tasks and agents, with progress bars and wall-clock runtimes.
+Runs on Linux, macOS and Windows.
 
 Uses no tokens and makes no network calls. It only reads local files:
   ~/.claude/sessions/*.json        live Claude sessions (pid, cwd, status, name)
   ~/.claude/projects/*/<sid>.jsonl session transcripts, read incrementally
   ~/.claude/jobs/*/state.json      background "jobs", if any are active
-  /proc                            process tree, CPU, memory, real log files
+  the process table (via psutil)   which sessions are alive, CPU, memory, log files
+(~/.claude is $CLAUDE_CONFIG_DIR when that is set.)
 
 Progress comes from the last few KB of each task's output, in this order:
   "PROGRESS 12/40 msg" lines, tqdm bars, "step 3/10"-style counters,
   "[3/10]" brackets, then plain percentages.
 
 Usage limits, context windows and cost come from ~/.claude/progress/statusline/,
-written by ~/.claude/statusline.sh each time a session redraws its status line.
+written by a status-line hook each time a session redraws its status line
+(see the README).
 
 The layout follows the window size: mini (small, e.g. snapped to a corner),
 compact (medium) or full (e.g. half the screen or larger); see --view.
@@ -26,7 +29,6 @@ import glob
 import json
 import os
 import re
-import select
 import shutil
 import signal
 import stat
@@ -34,10 +36,18 @@ import sys
 import time
 import unicodedata
 
+try:
+    import psutil
+except ImportError:  # pragma: no cover
+    sys.exit("claude-progress needs the psutil package: python -m pip install psutil\n"
+             "(installing claude-progress with pip or pipx brings it in automatically)")
+
+__version__ = "1.0.0"
+
+IS_WINDOWS = os.name == "nt"
+IS_LINUX = sys.platform.startswith("linux")
 BASE = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude")
 HOME = os.path.expanduser("~")
-TICK = os.sysconf("SC_CLK_TCK")
-PAGE = os.sysconf("SC_PAGE_SIZE")
 TAIL_BYTES = 6144
 RECENT_DONE_S = 600     # keep finished tasks on screen for 10 minutes
 STALL_S = 600           # warn when a task prints nothing for 10 min with idle CPU
@@ -135,9 +145,16 @@ def fmt_tok(n):
 
 
 def short_path(p):
+    """/home/me/x -> ~/x (C:\\Users\\me\\x -> ~\\x on Windows)."""
     if not p:
         return ""
-    return "~" + p[len(HOME):] if p == HOME or p.startswith(HOME + "/") else p
+    home = HOME.rstrip("/\\")
+    same = (lambda a, b: a.lower() == b.lower()) if IS_WINDOWS else (lambda a, b: a == b)
+    if same(p, home):
+        return "~"
+    if same(p[:len(home)], home) and p[len(home):len(home) + 1] in ("/", "\\"):
+        return "~" + p[len(home):]
+    return p
 
 
 def iso_to_epoch(ts):
@@ -171,80 +188,118 @@ def clean(text):
     return CTRL_RE.sub("", text)
 
 
-# ================================================================= /proc
-
-BTIME = 0.0
-for _line in (read("/proc/stat") or "").splitlines():
-    if _line.startswith("btime "):
-        BTIME = float(_line.split()[1])
-
+# ================================================================= processes
+#
+# All process information comes from psutil, so the same code runs on Linux,
+# macOS and Windows.
 
 class Proc:
-    __slots__ = ("pid", "ppid", "comm", "start", "ticks", "rss", "children")
+    __slots__ = ("pid", "ppid", "name", "start", "cpu", "rss", "children")
 
-    def __init__(self, pid, ppid, comm, start, ticks, rss):
-        self.pid, self.ppid, self.comm = pid, ppid, comm
-        self.start, self.ticks, self.rss = start, ticks, rss
+    def __init__(self, pid, ppid, name, start, cpu, rss):
+        self.pid, self.ppid, self.name = pid, ppid, name
+        self.start = start   # epoch seconds
+        self.cpu = cpu       # user + system CPU seconds so far
+        self.rss = rss       # resident memory, bytes
         self.children = []
 
 
+def proc_name(name):
+    """'claude.exe' and 'Claude' -> 'claude' so names compare the same everywhere."""
+    name = (name or "").lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
 def scan_procs():
-    """One pass over /proc: pid -> Proc, with children linked."""
+    """One pass over every process: pid -> Proc, with children linked.
+    Processes we may not inspect (other users' on macOS/Windows) still appear,
+    with zero CPU and memory, so the process tree stays whole."""
     procs = {}
-    for name in os.listdir("/proc"):
-        if not name.isdigit():
+    attrs = ["ppid", "name", "create_time", "cpu_times", "memory_info"]
+    for ps in psutil.process_iter(attrs, ad_value=None):
+        i = ps.info
+        if i.get("create_time") is None:
             continue
-        st = read(f"/proc/{name}/stat")
-        if not st:
-            continue
-        r = st.rfind(")")
-        f = st[r + 2:].split()
-        try:
-            procs[int(name)] = Proc(
-                int(name), int(f[1]), st[st.find("(") + 1:r], int(f[19]),
-                int(f[11]) + int(f[12]), int(f[21]) * PAGE)
-        except (IndexError, ValueError):
-            continue
+        ct, mi = i.get("cpu_times"), i.get("memory_info")
+        procs[ps.pid] = Proc(ps.pid, i.get("ppid") or 0, proc_name(i.get("name")),
+                             i["create_time"], (ct.user + ct.system) if ct else 0.0,
+                             mi.rss if mi else 0)
     for p in procs.values():
         parent = procs.get(p.ppid)
-        if parent:
+        if parent and parent is not p:
             parent.children.append(p)
     return procs
 
 
 def descendants(p):
-    out, stack = [], list(p.children)
+    out, stack, seen = [], list(p.children), {p.pid}
     while stack:
         c = stack.pop()
+        if c.pid in seen:  # Windows can reuse a dead parent's pid: guard against loops
+            continue
+        seen.add(c.pid)
         out.append(c)
         stack.extend(c.children)
     return out
 
 
 def cmdline(pid):
-    raw = read(f"/proc/{pid}/cmdline", "rb") or b""
-    return raw.replace(b"\0", b" ").decode("utf-8", "replace").strip()
+    try:
+        return " ".join(psutil.Process(pid).cmdline()).strip()
+    except (psutil.Error, OSError):
+        return ""
 
 
 def short_cmd(cmd):
     """'/long/path/to/python -u /x/y/script.py --a' -> 'python -u script.py --a'"""
     parts = cmd.split()
-    out = [os.path.basename(x) if x.startswith("/") and i < 3 else x
+    out = [os.path.basename(x) if os.path.isabs(x) and i < 3 else x
            for i, x in enumerate(parts)]
     return " ".join(out)
 
 
-def fd_target(pid, fd):
+def proc_cwd(pid):
     try:
-        return os.readlink(f"/proc/{pid}/fd/{fd}")
-    except OSError:
-        return None
+        return psutil.Process(pid).cwd()
+    except (psutil.Error, OSError):
+        return "?"
+
+
+TASK_FILE_RE = re.compile(r"[\\/]tasks[\\/]([\w-]+)\.output$")
+
+
+def stdio_files(pid):
+    """Regular files a process writes its output to, stdout first.
+    Linux and macOS know which open file is stdout (fd 1) and stderr (fd 2).
+    Windows does not number open files, so there only a Claude task capture
+    (.../tasks/<id>.output) is taken: any other open file could be anything."""
+    paths = []
+    if IS_LINUX:
+        for fd in (1, 2):
+            try:
+                paths.append(os.readlink(f"/proc/{pid}/fd/{fd}"))
+            except OSError:
+                pass
+    else:
+        try:
+            files = psutil.Process(pid).open_files()
+        except (psutil.Error, OSError):
+            return []
+        if IS_WINDOWS:
+            paths = [f.path for f in files if TASK_FILE_RE.search(f.path)]
+        else:
+            paths = [f.path for f in sorted(files, key=lambda f: f.fd) if f.fd in (1, 2)]
+    out = []
+    for path in paths:
+        if is_regular(path) and path not in out:
+            out.append(path)
+    return out
 
 
 def is_regular(path):
     try:
-        return bool(path) and path.startswith("/") and stat.S_ISREG(os.stat(path).st_mode)
-    except OSError:
+        return bool(path) and os.path.isabs(path) and stat.S_ISREG(os.stat(path).st_mode)
+    except (OSError, ValueError):
         return False
 
 
@@ -255,8 +310,30 @@ def mtime_of(path):
         return None
 
 
-def proc_start_epoch(p):
-    return BTIME + p.start / TICK
+def linux_clock_ticks():
+    try:
+        return os.sysconf("SC_CLK_TCK")
+    except (AttributeError, ValueError, OSError):
+        return 100
+
+
+def is_session_process(p, s):
+    """Is p still the process that wrote session file s, or has its pid been
+    reused by something else since?"""
+    started = (s.get("startedAt") or 0) / 1000
+    if started and p.start > started + 60:
+        return False  # this process began after the session did: a reused pid
+    raw = str(s.get("procStart") or "")
+    if raw.isdigit():
+        n = int(raw)
+        if n > 1e11:   # epoch milliseconds
+            return abs(n / 1000 - p.start) < 2
+        if n > 1e9:    # epoch seconds
+            return abs(n - p.start) < 2
+        if IS_LINUX:   # clock ticks since boot (/proc/<pid>/stat field 22)
+            ticks = (p.start - psutil.boot_time()) * linux_clock_ticks()
+            return abs(ticks - n) < linux_clock_ticks()  # within a second
+    return True
 
 
 # ================================================================= progress
@@ -338,7 +415,7 @@ TOOL_USE_RE = re.compile(rb'"type":"tool_use","id":"([^"]+)","name":"(Bash|Agent
 ANY_TOOL_RE = re.compile(rb'"type":"tool_use","id":"[^"]+","name":"([^"]+)"')
 TOOL_RESULT_ID_RE = re.compile(rb'"tool_use_id":"([^"]+)"')
 STOP_TOOLS = ("TaskStop", "KillShell", "KillBash")  # tools that end a background task
-OUT_PATH_RE = re.compile(r"(/\S+/tasks/[\w-]+\.output)")
+OUT_PATH_RE = re.compile(r"((?:[A-Za-z]:)?[\\/]\S*?[\\/]tasks[\\/][\w-]+\.output)")
 NOTIF_RE = re.compile(rb"<task-notification>(.*?)</task-notification>", re.S)
 TAG_RES = {k: re.compile(rb"<" + k.encode() + rb">(.*?)</" + k.encode() + rb">", re.S)
            for k in ("task-id", "tool-use-id", "status", "summary")}
@@ -669,7 +746,7 @@ def log_error(exc):
             os.replace(ERROR_LOG, ERROR_LOG + ".old")
         with open(ERROR_LOG, "a") as f:
             f.write(time.strftime("--- %Y-%m-%d %H:%M:%S\n"))
-            f.write("".join(traceback.format_exception(exc)))
+            f.write("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
     except OSError:
         pass
     return f"{type(exc).__name__}: {exc}"[:80]
@@ -782,12 +859,12 @@ class Monitor:
             if prev and prev[2] == p.start:
                 dt = now - prev[1]
                 if dt > 0:
-                    total += (p.ticks - prev[0]) / TICK / dt * 100
+                    total += max(0.0, p.cpu - prev[0]) / dt * 100
             else:
-                life = now - proc_start_epoch(p)
+                life = now - p.start
                 if life > 0:
-                    total += p.ticks / TICK / life * 100
-            self.cpu_prev[p.pid] = (p.ticks, now, p.start)
+                    total += p.cpu / life * 100
+            self.cpu_prev[p.pid] = (p.cpu, now, p.start)
         return total
 
     def subagent_for(self, transcript, sid, tool):
@@ -832,22 +909,19 @@ class Monitor:
             except ValueError:
                 continue
             p = procs.get(s.get("pid"))
-            if not p or str(p.start) != str(s.get("procStart", p.start)):
+            if not p or not is_session_process(p, s):
                 continue  # session process is gone
             seen_pids.add(p.pid)
             sessions.append(self._session(s, p, procs, now, show_all, seen_keys))
         # Claude processes that never registered a session file (e.g. claude -p)
         for p in procs.values():
-            if p.comm == "claude" and p.pid not in seen_pids:
+            if p.name == "claude" and p.pid not in seen_pids:
                 parent = procs.get(p.ppid)
-                if parent and parent.comm == "claude":
+                if parent and parent.name == "claude":
                     continue
-                try:
-                    cwd = os.readlink(f"/proc/{p.pid}/cwd")
-                except OSError:
-                    cwd = "?"
+                cwd = proc_cwd(p.pid)
                 s = {"pid": p.pid, "cwd": cwd, "name": short_cmd(cmdline(p.pid))[:60],
-                     "status": "unregistered", "startedAt": proc_start_epoch(p) * 1000}
+                     "status": "unregistered", "startedAt": p.start * 1000}
                 sessions.append(self._session(s, p, procs, now, show_all, seen_keys))
 
         def order(x):
@@ -901,7 +975,7 @@ class Monitor:
             "pid": s["pid"], "name": s.get("name") or "", "cwd": s.get("cwd") or "",
             "status": s.get("status") or "?", "kind": s.get("kind") or "",
             "version": s.get("version") or "",
-            "started": (s.get("startedAt") or 0) / 1000 or proc_start_epoch(p),
+            "started": (s.get("startedAt") or 0) / 1000 or p.start,
             "status_since": (s.get("statusUpdatedAt") or 0) / 1000 or None,
             "tasks": [], "agents": [],
             "cpu": self.cpu_pct([p], now), "rss": p.rss,
@@ -923,11 +997,11 @@ class Monitor:
         # to tasks/<id>.output, a foreground one runs from a shell snapshot.
         wrappers = {}
         for c in p.children:
-            out_fd = fd_target(c.pid, 1) or ""
-            m = re.search(r"/tasks/([\w-]+)\.output$", out_fd)
-            if m:
-                wrappers[m.group(1)] = (c, out_fd)
-                self.seen_running[m.group(1)] = now
+            task_files = [f for f in stdio_files(c.pid) if TASK_FILE_RE.search(f)]
+            if task_files:
+                task_id = TASK_FILE_RE.search(task_files[0]).group(1)
+                wrappers[task_id] = (c, task_files[0])
+                self.seen_running[task_id] = now
             elif "shell-snapshots" in cmdline(c.pid):
                 wrappers[f"fg:{c.pid}"] = (c, None)
 
@@ -964,7 +1038,7 @@ class Monitor:
                 "started": t["started"], "ended": ended, "summary": t["summary"],
             })
 
-        proc_start = proc_start_epoch(p)
+        proc_start = p.start
         for t in tools.values():
             if t["kind"] != "agent":
                 continue
@@ -1001,15 +1075,14 @@ class Monitor:
     def _task(self, key, wrapper, out_file, tool, now, bg):
         group = [wrapper] + descendants(wrapper)
         work = [x for x in group if x is not wrapper] or [wrapper]
-        busiest = max(work, key=lambda x: (x.ticks, -x.pid))
+        busiest = max(work, key=lambda x: (x.cpu, -x.pid))
         logs = []
         if out_file and is_regular(out_file):
             logs.append(out_file)
         for x in work:
-            for fd in (1, 2):
-                tgt = fd_target(x.pid, fd)
-                if is_regular(tgt) and tgt not in logs:
-                    logs.append(tgt)
+            for f in stdio_files(x.pid):
+                if f not in logs:
+                    logs.append(f)
         mtimes = {}
         for f in logs:
             try:
@@ -1028,7 +1101,7 @@ class Monitor:
             if prog is not None and recent:
                 break
 
-        start = proc_start_epoch(wrapper)
+        start = wrapper.start
         elapsed = now - start
         rate, eta_s = None, None
         if prog:
@@ -1355,8 +1428,9 @@ def usage_card(u, st, width, now, interval, live, level):
         extra.append(pace_field(info, now))
         body += rows("", extra, inner)
     if not infos:
-        body += wrap("limits", "No usage-limit reading yet. It appears once a Claude session "
-                     "redraws its status line (needs a Pro/Max plan).", inner, code=DIM,
+        body += wrap("limits", "No usage-limit reading yet. Limits appear once the status-line "
+                     "hook is set up (see the README) and a session redraws its status line; "
+                     "Claude only reports them on Pro and Max plans.", inner, code=DIM,
                      max_lines=1 if level == "compact" else 3)
 
     if level == "compact":
@@ -1655,8 +1729,8 @@ def task_lines(t, inner, now, verbose, level):
         pf.append([(f"{t['nprocs']} processes", DIM)])
     out += rows("", pf, inner, indent=I)
     if t["log"]:
-        m = re.search(r"/tasks/([\w-]+\.output)$", t["log"])
-        shown = f"Claude task capture {m.group(1)}" if m else short_path(t["log"])
+        m = TASK_FILE_RE.search(t["log"])
+        shown = f"Claude task capture {m.group(1)}.output" if m else short_path(t["log"])
         lf = [[(shown, None)], [(fmt_mem(t["log_size"]), DIM)]]
         if t["log_mtime"]:
             lf.append([("updated ", DIM), (fmt_ago(t["log_mtime"], now), None)])
@@ -1886,6 +1960,117 @@ def split_keys(buf):
     return keys
 
 
+class UnixTerminal:
+    """Raw-ish keyboard input with select(); a pipe wakes the loop on resize."""
+
+    def __init__(self):
+        import termios
+        self.termios = termios
+        self.fd = sys.stdin.fileno() if sys.stdin.isatty() else None
+        self.old = termios.tcgetattr(self.fd) if self.fd is not None else None
+        self.wake_r, self.wake_w = os.pipe()
+        os.set_blocking(self.wake_w, False)
+
+    def __enter__(self):
+        import tty
+        signal.signal(signal.SIGWINCH, self._on_winch)
+        if self.fd is not None:
+            tty.setcbreak(self.fd)
+        return self
+
+    def _on_winch(self, *_):
+        try:
+            os.write(self.wake_w, b"w")
+        except OSError:
+            pass
+
+    def wait(self, timeout):
+        """-> (keys, resized) after at most timeout seconds."""
+        import select
+        watch = [self.wake_r] + ([self.fd] if self.fd is not None else [])
+        try:
+            ready, _, _ = select.select(watch, [], [], max(0.0, timeout))
+        except InterruptedError:
+            return [], False
+        if self.wake_r in ready:
+            os.read(self.wake_r, 64)
+            return [], True
+        if self.fd is not None and self.fd in ready:
+            return split_keys(os.read(self.fd, 64)), False
+        return [], False
+
+    def __exit__(self, *_):
+        if self.old is not None:
+            self.termios.tcsetattr(self.fd, self.termios.TCSADRAIN, self.old)
+        os.close(self.wake_r)
+        os.close(self.wake_w)
+
+
+# Windows console scan codes after a 0x00/0xE0 prefix -> the ANSI keys used above
+WIN_KEYS = {"H": b"\x1b[A", "P": b"\x1b[B", "I": b"\x1b[5~", "Q": b"\x1b[6~",
+            "G": b"\x1b[H", "O": b"\x1b[F"}
+
+
+def win_keys(chars):
+    """['\\xe0', 'H', 'q'] (from msvcrt.getwch) -> [b'\\x1b[A', b'q']"""
+    keys, it = [], iter(chars)
+    for ch in it:
+        if ch in ("\x00", "\xe0"):
+            code = WIN_KEYS.get(next(it, ""))
+            if code:
+                keys.append(code)
+        else:
+            keys.append(ch.encode("utf-8", "replace"))
+    return keys
+
+
+class WindowsTerminal:
+    """Keyboard via msvcrt; Windows has no resize signal, so poll the size."""
+
+    def __init__(self):
+        import msvcrt
+        self.msvcrt = msvcrt
+
+    def __enter__(self):
+        return self
+
+    def wait(self, timeout):
+        end = time.monotonic() + max(0.0, timeout)
+        size = shutil.get_terminal_size()
+        while True:
+            if self.msvcrt.kbhit():
+                chars = []
+                while self.msvcrt.kbhit():
+                    chars.append(self.msvcrt.getwch())
+                return win_keys(chars), False
+            if shutil.get_terminal_size() != size:
+                return [], True
+            left = end - time.monotonic()
+            if left <= 0:
+                return [], False
+            time.sleep(min(0.05, left))
+
+    def __exit__(self, *_):
+        pass
+
+
+def enable_windows_ansi():
+    """Turn on ANSI escape handling in the Windows console (Windows 10 and
+    later). Windows Terminal has it on already. False if the console refuses."""
+    if not IS_WINDOWS:
+        return True
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        mode = ctypes.c_uint32()
+        if not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            return False
+        return bool(kernel32.SetConsoleMode(handle, mode.value | 0x0004))
+    except (AttributeError, OSError):
+        return False
+
+
 def main():
     ap = argparse.ArgumentParser(description="Show Claude Code sessions, background "
                                  "tasks and agents on this machine. Uses no tokens.")
@@ -1904,11 +2089,22 @@ def main():
                     help="more output lines and the full command (full view)")
     ap.add_argument("-U", "--no-usage", action="store_true",
                     help="hide the Claude usage panel at the top")
-    ap.add_argument("--no-color", action="store_true")
+    ap.add_argument("--no-color", action="store_true",
+                    help="no colours (also when the NO_COLOR variable is set)")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     args = ap.parse_args()
+    if args.interval <= 0:
+        ap.error("--interval must be more than 0")
 
-    live = not args.once and sys.stdout.isatty()
-    st = Style(sys.stdout.isatty() and not args.no_color and not os.environ.get("NO_COLOR"))
+    # Box drawing and bars must never crash output to a file or an old code page.
+    try:
+        sys.stdout.reconfigure(errors="replace")
+    except (AttributeError, ValueError):
+        pass
+    tty_out = sys.stdout.isatty()
+    ansi = tty_out and enable_windows_ansi()
+    live = not args.once and ansi
+    st = Style(ansi and not args.no_color and not os.environ.get("NO_COLOR"))
     mon = Monitor()
 
     if not live:
@@ -1921,79 +2117,63 @@ def main():
         print("\n".join(header + [""] + body))
         return
 
-    import termios
-    import tty
-    fd = sys.stdin.fileno() if sys.stdin.isatty() else None
-    old = termios.tcgetattr(fd) if fd is not None else None
-    wake_r, wake_w = os.pipe()
-    os.set_blocking(wake_w, False)
-
-    def on_winch(*_):
-        try:
-            os.write(wake_w, b"w")
-        except OSError:
-            pass
-    signal.signal(signal.SIGWINCH, on_winch)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     verbose, show_usage, view = args.verbose, not args.no_usage, args.view
     scroll = 0
+    term = WindowsTerminal() if IS_WINDOWS else UnixTerminal()
     try:
-        if fd is not None:
-            tty.setcbreak(fd)
-        sys.stdout.write("\x1b[?1049h\x1b[?25l")  # alternate screen, hide cursor
-        data, good, error = None, None, None
-        while True:
-            if data is None:
-                deadline = time.monotonic() + args.interval
-                try:
-                    data = good = mon.snapshot(args.all)
-                    error = None
-                except Exception as e:  # never let one bad refresh kill the monitor
-                    error = log_error(e)
-                    data = good or {"sessions": [], "jobs": [], "usage": None}
-            size = shutil.get_terminal_size((MAX_WIDTH, 40))
-            shown = dict(data, usage=data["usage"] if show_usage else None)
-            try:
-                header, body, level = render(shown, st, size.columns, size.lines,
-                                             args.interval, True, verbose, view)
-            except Exception as e:
-                error = log_error(e)
-                header, body, level = [], [], "mini"
-            if error:
-                header = [st(f"⚠ refresh failed ({error}); retrying every "
-                             f"{args.interval:g}s · details: {ERROR_LOG}"[: size.columns],
-                             C_YELLOW)] + header
-            if level != "mini":
-                header = header + [""]
-            room = max(1, size.lines - len(header))
-            if len(body) > room:  # scroll; last line is a footer
-                room = max(1, room - 1)
-                scroll = max(0, min(scroll, len(body) - room))
-                view_lines = body[scroll:scroll + room]
-                below = len(body) - scroll - room
-                tip = f" ↑ {scroll} above" if scroll else ""
-                tip += f" ↓ {below} below" if below else ""
-                footer = st(f"{tip} · ↑↓/j k scroll, space page"[: size.columns], DIM)
-                screen = header + view_lines + [footer]
-            else:
-                scroll = 0
-                screen = header + body
-            sys.stdout.write("\x1b[H\x1b[2J" + "\n".join(screen))
-            sys.stdout.flush()
-            page = max(1, room - 2)
+        with term:
+            sys.stdout.write("\x1b[?1049h\x1b[?25l")  # alternate screen, hide cursor
+            data, good, error = None, None, None
             while True:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    data = None
-                    break
-                watch = [wake_r] + ([fd] if fd is not None else [])
-                ready, _, _ = select.select(watch, [], [], left)
-                if wake_r in ready:  # terminal resized: redraw cached data
-                    os.read(wake_r, 64)
-                    break
-                if fd is not None and fd in ready:
+                if data is None:
+                    deadline = time.monotonic() + args.interval
+                    try:
+                        data = good = mon.snapshot(args.all)
+                        error = None
+                    except Exception as e:  # never let one bad refresh kill the monitor
+                        error = log_error(e)
+                        data = good or {"sessions": [], "jobs": [], "usage": None}
+                size = shutil.get_terminal_size((MAX_WIDTH, 40))
+                shown = dict(data, usage=data["usage"] if show_usage else None)
+                try:
+                    header, body, level = render(shown, st, size.columns, size.lines,
+                                                 args.interval, True, verbose, view)
+                except Exception as e:
+                    error = log_error(e)
+                    header, body, level = [], [], "mini"
+                if error:
+                    header = [st(f"⚠ refresh failed ({error}); retrying every "
+                                 f"{args.interval:g}s · details: {ERROR_LOG}"[: size.columns],
+                                 C_YELLOW)] + header
+                if level != "mini":
+                    header = header + [""]
+                room = max(1, size.lines - len(header))
+                if len(body) > room:  # scroll; last line is a footer
+                    room = max(1, room - 1)
+                    scroll = max(0, min(scroll, len(body) - room))
+                    view_lines = body[scroll:scroll + room]
+                    below = len(body) - scroll - room
+                    tip = f" ↑ {scroll} above" if scroll else ""
+                    tip += f" ↓ {below} below" if below else ""
+                    footer = st(f"{tip} · ↑↓/j k scroll, space page"[: size.columns], DIM)
+                    screen = header + view_lines + [footer]
+                else:
+                    scroll = 0
+                    screen = header + body
+                sys.stdout.write("\x1b[H\x1b[2J" + "\n".join(screen))
+                sys.stdout.flush()
+                page = max(1, room - 2)
+                while True:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
+                        data = None
+                        break
+                    keys, resized = term.wait(left)
+                    if resized:  # redraw cached data at the new size
+                        break
                     act = None
-                    for key in split_keys(os.read(fd, 64)):
+                    for key in keys:
                         if key in (b"q", b"Q", b"\x03"):
                             return
                         if key in (b"r", b"R"):
@@ -2029,8 +2209,6 @@ def main():
     finally:
         sys.stdout.write("\x1b[?25h\x1b[?1049l")
         sys.stdout.flush()
-        if old is not None:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
 if __name__ == "__main__":

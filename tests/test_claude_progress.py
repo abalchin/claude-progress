@@ -1,17 +1,24 @@
-"""Tests for claude-progress. Run: python3 -m unittest test_claude_progress -v
-Uses a throwaway CLAUDE_CONFIG_DIR, never the real ~/.claude."""
+"""Tests for claude-progress. Run from the project folder:
+    python -m unittest discover -s tests -v
+They use a throwaway CLAUDE_CONFIG_DIR, never the real ~/.claude."""
+import atexit
 import importlib.machinery
 import importlib.util
 import json
 import os
 import shutil
+import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from datetime import datetime, timezone
+from unittest import mock
 
-SCRIPT = os.environ.get("CLAUDE_PROGRESS", os.path.expanduser("~/.local/bin/claude-progress"))
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = os.environ.get("CLAUDE_PROGRESS", os.path.join(HERE, "..", "claude_progress.py"))
 CFG = tempfile.mkdtemp(prefix="cp-test-")
+atexit.register(shutil.rmtree, CFG, True)
 os.environ["CLAUDE_CONFIG_DIR"] = CFG
 _loader = importlib.machinery.SourceFileLoader("claude_progress", SCRIPT)
 _spec = importlib.util.spec_from_loader("claude_progress", _loader)
@@ -99,8 +106,7 @@ class Base(unittest.TestCase):
     def session(self, lines, show_all=False, proc_started=NOW - 7200, mon=None):
         self.write(lines)
         mon = mon or cp.Monitor()
-        start_ticks = int((proc_started - cp.BTIME) * cp.TICK)
-        p = cp.Proc(os.getpid(), 1, "claude", start_ticks, 0, 0)
+        p = cp.Proc(os.getpid(), 1, "claude", proc_started, 0.0, 0)
         s = {"sessionId": SID, "pid": p.pid, "cwd": "/tmp/proj", "status": "idle",
              "startedAt": proc_started * 1000}
         return mon._session(s, p, {p.pid: p}, NOW, show_all, set())
@@ -245,6 +251,153 @@ class Progress(unittest.TestCase):
 
     def test_nothing(self):
         self.assertIsNone(self.p("hello\nworld"))
+
+
+class Processes(unittest.TestCase):
+    def test_scan_finds_this_process_and_its_parent(self):
+        procs = cp.scan_procs()
+        me = procs[os.getpid()]
+        self.assertLess(abs(me.start - cp.psutil.Process().create_time()), 1)
+        self.assertGreater(me.rss, 0)
+        if me.ppid in procs:
+            self.assertIn(me, procs[me.ppid].children)
+
+    def test_proc_name_normalised(self):
+        self.assertEqual(cp.proc_name("Claude.EXE"), "claude")
+        self.assertEqual(cp.proc_name(None), "")
+
+    def test_session_process_identity(self):
+        me = cp.scan_procs()[os.getpid()]
+        self.assertTrue(cp.is_session_process(me, {"startedAt": (me.start + 1) * 1000}))
+        # a session that began long before this process started: the pid was reused
+        self.assertFalse(cp.is_session_process(me, {"startedAt": (me.start - 3600) * 1000}))
+        self.assertTrue(cp.is_session_process(me, {"procStart": str(int(me.start * 1000))}))
+        self.assertFalse(cp.is_session_process(me, {"procStart": str(int(me.start - 99))}))
+        self.assertTrue(cp.is_session_process(me, {"procStart": "not-a-number"}))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux clock ticks")
+    def test_linux_procstart_ticks(self):
+        with open(f"/proc/{os.getpid()}/stat") as f:
+            ticks = f.read().rsplit(")", 1)[1].split()[19]
+        me = cp.scan_procs()[os.getpid()]
+        self.assertTrue(cp.is_session_process(me, {"procStart": ticks}))
+        self.assertFalse(cp.is_session_process(me, {"procStart": str(int(ticks) - 500)}))
+
+
+@unittest.skipIf(os.name == "nt", "needs a POSIX shell to redirect output")
+class TaskDiscovery(Base):
+    """A real child process writing to tasks/<id>.output, as Claude starts them."""
+
+    def setUp(self):
+        super().setUp()
+        tasks = os.path.join(CFG, "tmp", "tasks")
+        os.makedirs(tasks)
+        self.out = os.path.join(tasks, "bxyz123.output")
+        with open(self.out, "w") as out:
+            self.child = subprocess.Popen(
+                [sys.executable, "-u", "-c",
+                 "import time\nfor i in range(1, 600):\n print(f'PROGRESS {i}/600 step', "
+                 "flush=True)\n time.sleep(0.05)"],
+                stdout=out, stderr=subprocess.STDOUT)
+        for _ in range(100):
+            if os.path.getsize(self.out):
+                break
+            time.sleep(0.02)
+
+    def tearDown(self):
+        self.child.kill()
+        self.child.wait()
+
+    def discover(self):
+        procs = cp.scan_procs()
+        me = procs[os.getpid()]
+        lines = bg_bash(NOW - 30, "tu1", "bxyz123", "Counting", out_path=self.out)
+        self.write(lines)
+        s = {"sessionId": SID, "pid": me.pid, "cwd": "/tmp", "status": "idle",
+             "startedAt": me.start * 1000}
+        mon = cp.Monitor()
+        return mon, mon._session(s, me, procs, time.time(), False, set())
+
+    def check(self):
+        mon, sess = self.discover()
+        (t,) = sess["tasks"]
+        self.assertTrue(t["running"])
+        self.assertEqual(t["desc"], "Counting")
+        self.assertEqual(t["prog"]["total"], 600)
+        self.assertEqual(os.path.realpath(t["log"]), os.path.realpath(self.out))
+        self.assertIn("bxyz123", mon.seen_running)
+
+    def test_linux_path(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("Linux only")
+        self.check()
+
+    def test_macos_path(self):
+        """The macOS branch (psutil open_files with fd numbers) also runs on Linux."""
+        with mock.patch.object(cp, "IS_LINUX", False), mock.patch.object(cp, "IS_WINDOWS", False):
+            self.check()
+
+    def test_windows_path(self):
+        """The Windows branch ignores fd numbers and takes only task captures."""
+        with mock.patch.object(cp, "IS_LINUX", False), mock.patch.object(cp, "IS_WINDOWS", True):
+            self.check()
+            other = os.path.join(CFG, "unrelated.log")
+            open(other, "w").close()
+            self.assertNotIn(other, cp.stdio_files(self.child.pid))
+
+    def test_task_ends_when_process_goes(self):
+        mon, _ = self.discover()
+        self.child.kill()
+        self.child.wait()
+        procs = cp.scan_procs()
+        me = procs[os.getpid()]
+        s = {"sessionId": SID, "pid": me.pid, "cwd": "/tmp", "status": "idle",
+             "startedAt": me.start * 1000}
+        (t,) = mon._session(s, me, procs, time.time(), False, set())["tasks"]
+        self.assertEqual((t["running"], t["status"], t["approx"]), (False, "ended", True))
+
+
+class CrossPlatform(unittest.TestCase):
+    def test_windows_keys(self):
+        self.assertEqual(cp.win_keys(["\xe0", "H", "q", "\x00", "P", "\xe0", "Z", " "]),
+                         [b"\x1b[A", b"q", b"\x1b[B", b" "])
+        self.assertEqual(cp.win_keys(["\xe0"]), [])  # truncated sequence
+
+    def test_unix_keys(self):
+        self.assertEqual(cp.split_keys(b"jj\x1b[A\x1b[6~q"),
+                         [b"j", b"j", b"\x1b[A", b"\x1b[6~", b"q"])
+
+    def test_task_file_paths(self):
+        for path in ("/tmp/claude-1000/-p/sid/tasks/b57awjxeu.output",
+                     "C:\\Users\\me\\AppData\\Local\\Temp\\claude\\tasks\\b57awjxeu.output"):
+            self.assertEqual(cp.TASK_FILE_RE.search(path).group(1), "b57awjxeu")
+        text = ("Command running in background with ID: b1. Output is being written to: "
+                "C:\\Users\\me\\Temp\\tasks\\b1.output. You will be notified")
+        self.assertEqual(cp.OUT_PATH_RE.search(text).group(1),
+                         "C:\\Users\\me\\Temp\\tasks\\b1.output")
+        text = "Output is being written to: /tmp/x/tasks/b1.output. You"
+        self.assertEqual(cp.OUT_PATH_RE.search(text).group(1), "/tmp/x/tasks/b1.output")
+
+    def test_short_path(self):
+        with mock.patch.object(cp, "HOME", "/home/me"):
+            self.assertEqual(cp.short_path("/home/me/proj"), "~/proj")
+            self.assertEqual(cp.short_path("/home/me"), "~")
+            self.assertEqual(cp.short_path("/home/meg/x"), "/home/meg/x")
+        with mock.patch.object(cp, "HOME", "C:\\Users\\Me"), \
+                mock.patch.object(cp, "IS_WINDOWS", True):
+            self.assertEqual(cp.short_path("c:\\users\\me\\proj"), "~\\proj")
+
+    def test_cli_once_and_version(self):
+        env = dict(os.environ, CLAUDE_CONFIG_DIR=CFG, NO_COLOR="1")
+        out = subprocess.run([sys.executable, SCRIPT, "--version"], env=env,
+                             capture_output=True, text=True, timeout=60)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn(cp.__version__, out.stdout)
+        for view in ("mini", "compact", "full"):
+            out = subprocess.run([sys.executable, SCRIPT, "--once", "-V", view], env=env,
+                                 capture_output=True, text=True, timeout=60)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("claude-progress", out.stdout)
 
 
 if __name__ == "__main__":

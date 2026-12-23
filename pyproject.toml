@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "claude-progress"
+dynamic = ["version"]
+description = "A terminal monitor for Claude Code: every session on this computer, its background tasks and agents, with progress bars, ETAs and usage limits. Reads local files only."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = ["psutil>=5.7"]
+keywords = ["claude", "claude-code", "monitor", "progress", "terminal"]
+classifiers = [
+    "Environment :: Console",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Monitoring",
+]
+
+[project.scripts]
+claude-progress = "claude_progress:main"
+
+[tool.setuptools]
+py-modules = ["claude_progress"]
+
+[tool.setuptools.dynamic]
+version = { attr = "claude_progress.__version__" }
